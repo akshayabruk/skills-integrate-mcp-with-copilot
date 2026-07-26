@@ -5,11 +5,14 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import RedirectResponse
+import json
 import os
 from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
@@ -77,6 +80,28 @@ activities = {
     }
 }
 
+TEACHERS_FILE = Path(__file__).with_name("teachers.json")
+SESSION_COOKIE_NAME = "teacher_session"
+
+
+def load_teachers() -> dict[str, str]:
+    if not TEACHERS_FILE.exists():
+        return {}
+    with TEACHERS_FILE.open("r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def get_current_teacher(request: Request) -> Optional[str]:
+    return request.cookies.get(SESSION_COOKIE_NAME)
+
+
+def require_teacher(request: Request) -> str:
+    teacher = get_current_teacher(request)
+    teachers = load_teachers()
+    if teacher not in teachers:
+        raise HTTPException(status_code=403, detail="Teacher authentication required")
+    return teacher
+
 
 @app.get("/")
 def root():
@@ -89,8 +114,10 @@ def get_activities():
 
 
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(activity_name: str, email: str, request: Request):
     """Sign up a student for an activity"""
+    require_teacher(request)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
@@ -111,8 +138,10 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(activity_name: str, email: str, request: Request):
     """Unregister a student from an activity"""
+    require_teacher(request)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
@@ -130,3 +159,38 @@ def unregister_from_activity(activity_name: str, email: str):
     # Remove student
     activity["participants"].remove(email)
     return {"message": f"Unregistered {email} from {activity_name}"}
+
+
+@app.post("/auth/login")
+async def login(request: Request):
+    payload = await request.json()
+    username = payload.get("username")
+    password = payload.get("password")
+    teachers = load_teachers()
+
+    if username in teachers and teachers[username] == password:
+        response = JSONResponse({"authenticated": True, "username": username})
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=username,
+            httponly=True,
+            samesite="lax",
+            path="/",
+        )
+        return response
+
+    raise HTTPException(status_code=401, detail="Invalid teacher credentials")
+
+
+@app.post("/auth/logout")
+def logout():
+    response = JSONResponse({"authenticated": False})
+    response.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    return response
+
+
+@app.get("/auth/status")
+def auth_status(request: Request):
+    teacher = get_current_teacher(request)
+    teachers = load_teachers()
+    return {"authenticated": teacher in teachers, "username": teacher}
